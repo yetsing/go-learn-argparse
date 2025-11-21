@@ -291,6 +291,18 @@ func (arg *Argument) Integer() *Argument {
 	return arg
 }
 
+func (arg *Argument) Float() *Argument {
+	arg.Actionv(func(s string) interface{} {
+		var err error
+		n, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			panic(err)
+		}
+		return n
+	})
+	return arg
+}
+
 func (arg *Argument) NArgs1(n int) *Argument {
 	arg.numArgsRange = newNArgsRange(n, n)
 	return arg
@@ -342,7 +354,28 @@ func (arg *Argument) ChoicesInt(choices ...int) *Argument {
 }
 
 func (arg *Argument) GetArgumentsLength() int {
-	return 0
+	namesSize := 0
+	for _, name := range arg.names {
+		namesSize += len(name)
+	}
+
+	if isPositional(arg.names[0], arg.prefixChars) {
+		// A set metavar means this replaces the names
+		if len(arg.metavar) != 0 {
+			// Indent and metavar
+			return 2 + len(arg.metavar)
+		}
+
+		// Indent and space-separated
+		return 2 + namesSize + len(arg.names) - 1
+	}
+	// Is an option - include both names _and_ metavar
+	// size = text + (", " between names)
+	size := namesSize + 2*(len(arg.names)-1)
+	if len(arg.metavar) != 0 && arg.numArgsRange.Equals(newNArgsRange(1, 1)) {
+		size += len(arg.metavar) + 1
+	}
+	return size + 2 // indent
 }
 
 func (arg *Argument) Equals(other interface{}) bool {
@@ -352,6 +385,30 @@ func (arg *Argument) Equals(other interface{}) bool {
 	default:
 		return reflect.DeepEqual(other, arg.get2())
 	}
+}
+
+func (arg *Argument) String() string {
+	//var sb *strings.Builder
+	//sb.WriteString("  ") // indent
+	//if isPositional(arg.names[0], arg.prefixChars) {
+	//	if len(arg.metavar) != 0 {
+	//		sb.WriteString(arg.metavar)
+	//	} else {
+	//		sb.WriteString(strings.Join(arg.names, " "))
+	//	}
+	//} else {
+	//	sb.WriteString(strings.Join(arg.names, ", "))
+	//	// If we have a metavar, and one narg - print the metavar
+	//	if len(arg.metavar) != 0 && arg.numArgsRange == newNArgsRange(1, 1) {
+	//		sb.WriteString(" " + arg.metavar)
+	//	} else if len(arg.metavar) != 0 && arg.numArgsRange.getMin() == arg.numArgsRange.getMax() && strings.Contains(arg.metavar, "> <") {
+	//		sb.WriteString(" " + arg.metavar)
+	//	}
+	//}
+	//
+	//// align multiline help message
+	//namePadding := strings.Repeat(" ", len(sb.String()))
+	return ""
 }
 
 //endregion
@@ -602,6 +659,14 @@ func intSliceToInterface(slice []int) []interface{} {
 	return result
 }
 
+func float64ToInterface(slice []float64) []interface{} {
+	result := make([]interface{}, len(slice))
+	for i, v := range slice {
+		result[i] = v
+	}
+	return result
+}
+
 // get2 return container value (such []string)
 func (arg *Argument) get2() []interface{} {
 	if len(arg.values) != 0 {
@@ -613,6 +678,8 @@ func (arg *Argument) get2() []interface{} {
 			return stringSliceToInterface(v)
 		case []int:
 			return intSliceToInterface(v)
+		case []float64:
+			return float64ToInterface(v)
 		case []interface{}:
 			return v
 		default:
@@ -638,30 +705,60 @@ func (arg *Argument) setGroupIdx(i int) {
 
 //endregion
 
+// region MutuallyExclusiveGroup
+
+type MutuallyExclusiveGroup struct {
+	parent   *ArgumentParser
+	required bool
+	elements []*Argument
+}
+
+func NewMutuallyExclusiveGroup(parent *ArgumentParser, required bool) *MutuallyExclusiveGroup {
+	m := &MutuallyExclusiveGroup{
+		parent:   parent,
+		required: required,
+	}
+	return m
+}
+
+func (m *MutuallyExclusiveGroup) AddArgument(args ...string) *Argument {
+	argument := m.parent.AddArgument(args...)
+	m.elements = append(m.elements, argument)
+	argument.setUsageNewlineCounter(m.parent.usageNewlineCounter)
+	argument.setGroupIdx(len(m.parent.groupNames))
+	return argument
+}
+
+// endregion
+
 //region ArgumentParser
 
 type Option func(*ArgumentParser)
 
 type ArgumentParser struct {
-	programName            string
-	version                string
-	description            string
-	epilog                 string
-	addDefaultArguments    DefaultArguments
-	exitOnDefaultArguments bool
-	prefixChars            string
-	assignChars            string
-	isParsed               bool
-	positionalArguments    []*Argument
-	optionalArguments      []*Argument
-	argumentMap            map[string]*Argument
-	parserPath             string
-	suppress               bool
-	usageMaxLineWidth      int
-	usageBreakOnMutex      bool
-	usageNewlineCounter    int
-	groupNames             []string
-	out                    io.Writer
+	programName             string
+	version                 string
+	description             string
+	epilog                  string
+	addDefaultArguments     DefaultArguments
+	exitOnDefaultArguments  bool
+	prefixChars             string
+	assignChars             string
+	isParsed                bool
+	positionalArguments     []*Argument
+	optionalArguments       []*Argument
+	argumentMap             map[string]*Argument
+	parserPath              string
+	subparsers              []*ArgumentParser
+	subparserMap            map[string]*ArgumentParser
+	subparserUsed           map[string]bool
+	mutuallyExclusiveGroups []*MutuallyExclusiveGroup
+	suppress                bool
+	usageMaxLineWidth       int
+	usageBreakOnMutex       bool
+	usageNewlineCounter     int
+	groupNames              []string
+	out                     io.Writer
 }
 
 func ArgumentParserWithProgramName(programName string) Option {
@@ -704,6 +801,8 @@ func NewArgumentParser(opts ...Option) *ArgumentParser {
 		assignChars:            "=",
 		isParsed:               false,
 		argumentMap:            make(map[string]*Argument),
+		subparserMap:           make(map[string]*ArgumentParser),
+		subparserUsed:          make(map[string]bool),
 		suppress:               false,
 		usageMaxLineWidth:      math.MaxInt,
 		usageBreakOnMutex:      false,
@@ -890,12 +989,304 @@ func (ap *ArgumentParser) GetIntSlice(name string) []int {
 	return ret
 }
 
+func (ap *ArgumentParser) GetFloatSlice(name string) []float64 {
+	if !ap.isParsed {
+		panic("Nothing parsed, no arguments are available.")
+	}
+	argument := ap.getArgument(name)
+	values := argument.get2()
+	var ret []float64
+	for _, v := range values {
+		s, ok := v.(float64)
+		if ok {
+			ret = append(ret, s)
+		} else {
+			panic(fmt.Sprintf("Argument '%s' contain invalid value %v(%T) in float slice.", name, v, v))
+		}
+	}
+	return ret
+}
+
+func (ap *ArgumentParser) IsUsed(name string) bool {
+	return ap.getArgument(name).isUsed
+}
+
+func (ap *ArgumentParser) String() string {
+	var sb strings.Builder
+	longestArgLength := ap.getLengthOfLongestArgument()
+
+	sb.WriteString(ap.usage())
+	sb.WriteString("\n\n")
+
+	if len(ap.description) > 0 {
+		sb.WriteString(ap.description)
+		sb.WriteString("\n\n")
+	}
+
+	hasVisiblePositionalArgs := false
+	for _, arg := range ap.positionalArguments {
+		if !arg.isHidden {
+			hasVisiblePositionalArgs = true
+			break
+		}
+	}
+	if hasVisiblePositionalArgs {
+		sb.WriteString("Positional Arguments:\n")
+	}
+
+	for _, argument := range ap.positionalArguments {
+		if !argument.isHidden {
+			s := argument.String()
+			sb.WriteString(s)
+			sb.WriteString(strings.Repeat(" ", longestArgLength-len(s)))
+		}
+	}
+
+	if len(ap.optionalArguments) > 0 {
+		if hasVisiblePositionalArgs {
+			sb.WriteString("\n")
+		}
+		sb.WriteString("Optional Arguments:\n")
+	}
+
+	for _, argument := range ap.optionalArguments {
+		if argument.groupIdx == 0 && !argument.isHidden {
+			s := argument.String()
+			sb.WriteString(s)
+			sb.WriteString(strings.Repeat(" ", longestArgLength-len(s)))
+		}
+	}
+
+	for i := 0; i < len(ap.groupNames); i++ {
+		sb.WriteString("\n")
+		sb.WriteString(ap.groupNames[i])
+		sb.WriteString(" (detailed usage):\n")
+		for _, argument := range ap.positionalArguments {
+			if argument.groupIdx == i+1 && !argument.isHidden {
+				s := argument.String()
+				sb.WriteString(s)
+				sb.WriteString(strings.Repeat(" ", longestArgLength-len(s)))
+			}
+		}
+	}
+
+	hasVisibleSubcommands := false
+	for _, subparser := range ap.subparserMap {
+		if !subparser.suppress {
+			hasVisibleSubcommands = true
+			break
+		}
+	}
+
+	if hasVisibleSubcommands {
+		if len(ap.positionalArguments) > 0 || len(ap.optionalArguments) > 0 {
+			sb.WriteString("\n")
+		}
+		sb.WriteString("Subcommands:\n")
+		for command, subparser := range ap.subparserMap {
+			if subparser.suppress {
+				continue
+			}
+
+			sb.WriteString("  ")
+			sb.WriteString(strings.Repeat(" ", longestArgLength-2))
+			sb.WriteString(command)
+			sb.WriteString(" ")
+			sb.WriteString(ap.description)
+			sb.WriteString("\n")
+		}
+	}
+
+	if len(ap.epilog) != 0 {
+		sb.WriteString("\n")
+		sb.WriteString(ap.epilog)
+		sb.WriteString("\n\n")
+	}
+	return sb.String()
+}
+
 //endregion
 
 //region private method
 
+func (ap *ArgumentParser) getBelongingMutex(arg *Argument) *MutuallyExclusiveGroup {
+	for _, mutex := range ap.mutuallyExclusiveGroups {
+		if slices.Contains(mutex.elements, arg) {
+			return mutex
+		}
+	}
+	return nil
+}
+
 func (ap *ArgumentParser) help() string {
-	return ""
+	return ap.String()
+}
+
+// Format usage part of help only
+func (ap *ArgumentParser) usage() string {
+	var sb strings.Builder
+
+	curline := "Usage: "
+	curline += ap.parserPath
+	multilineUsage := ap.usageMaxLineWidth < math.MaxInt
+	indentSize := len(curline)
+
+	dealWithOptionsOfGroup := func(groupIdx int) bool {
+		foundOptions := false
+		// Add any options inline here
+		var curMutex *MutuallyExclusiveGroup
+		usageNewlineCounter := -1
+		for _, argument := range ap.optionalArguments {
+			if argument.isHidden {
+				continue
+			}
+			if multilineUsage {
+				if argument.groupIdx != groupIdx {
+					continue
+				}
+				if usageNewlineCounter != argument.usageNewlineCounter {
+					if usageNewlineCounter >= 0 {
+						if len(curline) > indentSize {
+							sb.WriteString(curline)
+							sb.WriteByte('\n')
+							curline = strings.Repeat(" ", indentSize)
+						}
+					}
+					usageNewlineCounter = argument.usageNewlineCounter
+				}
+			}
+			foundOptions = true
+			argInlineUsage := argument.getInlineUsage()
+			argMutex := ap.getBelongingMutex(argument)
+			if curMutex != nil && argMutex == nil {
+				curline += "]"
+				if ap.usageBreakOnMutex {
+					sb.WriteString(curline)
+					sb.WriteByte('\n')
+					curline = strings.Repeat(" ", indentSize)
+				}
+			} else if curMutex == nil && argMutex != nil {
+				if (ap.usageBreakOnMutex && len(curline) > indentSize) || len(curline)+3+len(argInlineUsage) > ap.usageMaxLineWidth {
+					sb.WriteString(curline)
+					sb.WriteByte('\n')
+					curline = strings.Repeat(" ", indentSize)
+				}
+				curline += " ["
+			} else if curMutex != nil && argMutex != nil {
+				if curMutex != argMutex {
+					curline += "]"
+					if ap.usageBreakOnMutex || len(curline)+3+len(argInlineUsage) > ap.usageMaxLineWidth {
+						sb.WriteString(curline)
+						sb.WriteByte('\n')
+						curline = strings.Repeat(" ", indentSize)
+					}
+					curline += " ["
+				} else {
+					curline += "|"
+				}
+			}
+			curMutex = argMutex
+			if len(curline) != indentSize && len(curline)+1+len(argInlineUsage) > ap.usageMaxLineWidth {
+				sb.WriteString(curline)
+				sb.WriteByte('\n')
+				curline = strings.Repeat(" ", indentSize)
+				curline += " "
+			} else if curMutex == nil {
+				curline += " "
+			}
+			curline += argInlineUsage
+		}
+		if curMutex != nil {
+			curline += "]"
+		}
+		return foundOptions
+	}
+
+	foundOptions := dealWithOptionsOfGroup(0)
+
+	if foundOptions && multilineUsage && len(ap.positionalArguments) > 0 {
+		sb.WriteString(curline)
+		sb.WriteByte('\n')
+		curline = strings.Repeat(" ", indentSize)
+	}
+	// Put positional arguments after the optionals
+	for _, argument := range ap.positionalArguments {
+		if argument.isHidden {
+			continue
+		}
+		posArg := argument.metavar
+		if len(argument.metavar) == 0 {
+			posArg = argument.names[0]
+		}
+		if len(curline)+1+len(posArg) > ap.usageMaxLineWidth {
+			sb.WriteString(curline)
+			sb.WriteByte('\n')
+			curline = strings.Repeat(" ", indentSize)
+		}
+		curline += " "
+		if argument.numArgsRange.getMin() == 0 && !argument.numArgsRange.isRightBounded() {
+			curline += "["
+			curline += posArg
+			curline += "]..."
+		} else if argument.numArgsRange.getMin() == 1 && !argument.numArgsRange.isRightBounded() {
+			curline += posArg
+			curline += "..."
+		} else {
+			curline += posArg
+		}
+	}
+
+	if multilineUsage {
+		// Display options of other groups
+		for i := 0; i < len(ap.groupNames); i++ {
+			sb.WriteString(curline)
+			sb.WriteByte('\n')
+			sb.WriteByte('\n')
+			sb.WriteString(ap.groupNames[i])
+			sb.WriteString(":")
+			sb.WriteByte('\n')
+			curline = strings.Repeat(" ", indentSize)
+			dealWithOptionsOfGroup(i + 1)
+		}
+	}
+
+	sb.WriteString(curline)
+
+	// Put subcommands after positional arguments
+	if len(ap.subparserMap) > 0 {
+		sb.WriteString(" {")
+		i := 0
+		for command, subparser := range ap.subparserMap {
+			if subparser.suppress {
+				continue
+			}
+
+			if i == 0 {
+				sb.WriteString(command)
+			} else {
+				sb.WriteString(",")
+				sb.WriteString(command)
+			}
+			i++
+		}
+		sb.WriteString("}")
+	}
+	return sb.String()
+}
+
+func (ap *ArgumentParser) getLengthOfLongestArgument() int {
+	if len(ap.argumentMap) == 0 {
+		return 0
+	}
+	maxSize := 0
+	for _, arg := range ap.argumentMap {
+		n := arg.GetArgumentsLength()
+		if n > maxSize {
+			maxSize = n
+		}
+	}
+	// TODO subparser
+	return maxSize
 }
 
 func (ap *ArgumentParser) preprocessArguments(rawArguments []string) []string {
